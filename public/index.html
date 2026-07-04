@@ -1,0 +1,208 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Job Scheduler Dashboard</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #161b22; --border: #262c36; --text: #e6edf3;
+    --muted: #8b949e; --accent: #4f8cff; --green: #3fb950; --red: #f85149;
+    --yellow: #d29922; --purple: #a371f7;
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,Segoe UI,Roboto,sans-serif; }
+  header { padding:16px 24px; border-bottom:1px solid var(--border); display:flex; justify-content:space-between; align-items:center; }
+  header h1 { font-size:18px; margin:0; }
+  .badge { padding:2px 8px; border-radius:12px; font-size:12px; font-weight:600; }
+  main { padding:24px; display:grid; grid-template-columns: repeat(4, 1fr); gap:16px; }
+  .card { background:var(--panel); border:1px solid var(--border); border-radius:10px; padding:16px; }
+  .card h3 { margin:0 0 8px 0; font-size:13px; color:var(--muted); text-transform:uppercase; letter-spacing:0.5px; }
+  .stat { font-size:28px; font-weight:700; }
+  .full { grid-column: 1 / -1; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); }
+  th { color:var(--muted); font-weight:600; }
+  .status { padding:2px 8px; border-radius:10px; font-size:11px; font-weight:600; }
+  .status.queued { background:#1f2937; color:#93c5fd; }
+  .status.scheduled { background:#312e1f; color:var(--yellow); }
+  .status.claimed, .status.running { background:#1c3a5e; color:var(--accent); }
+  .status.completed { background:#0d3321; color:var(--green); }
+  .status.failed, .status.dead_letter { background:#3a1414; color:var(--red); }
+  .status.cancelled { background:#2a2a2a; color:var(--muted); }
+  button { background:var(--accent); color:white; border:none; border-radius:6px; padding:6px 12px; cursor:pointer; font-size:12px; }
+  button.danger { background:var(--red); }
+  button:hover { opacity:0.85; }
+  select, input { background:#0d1117; color:var(--text); border:1px solid var(--border); border-radius:6px; padding:6px; font-size:13px; }
+  .row { display:flex; gap:8px; align-items:center; margin-bottom:12px; flex-wrap:wrap; }
+  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; margin-right:6px; }
+  .dot.online { background:var(--green); } .dot.draining { background:var(--yellow); } .dot.offline { background:var(--red); }
+  .muted { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>⚙️ Job Scheduler Dashboard</h1>
+  <div id="login-status" class="muted">not logged in</div>
+</header>
+
+<main>
+  <div class="card full" id="login-panel">
+    <h3>Login</h3>
+    <div class="row">
+      <input id="email" placeholder="email" value="demo@example.com">
+      <input id="password" type="password" placeholder="password" value="password123">
+      <button onclick="login()">Login</button>
+      <span class="muted">Run <code>npm run seed</code> first for demo data.</span>
+    </div>
+  </div>
+
+  <div class="card"><h3>Jobs Completed (1h)</h3><div class="stat" id="stat-completed">–</div></div>
+  <div class="card"><h3>Online Workers</h3><div class="stat" id="stat-workers">–</div></div>
+  <div class="card"><h3>Dead Letter Queue</h3><div class="stat" id="stat-dlq">–</div></div>
+  <div class="card"><h3>Total Jobs</h3><div class="stat" id="stat-total">–</div></div>
+
+  <div class="card full">
+    <h3>Queues</h3>
+    <div id="queues-table"></div>
+  </div>
+
+  <div class="card full">
+    <h3>Job Explorer</h3>
+    <div class="row">
+      <select id="filter-status" onchange="loadJobs()">
+        <option value="">All statuses</option>
+        <option>queued</option><option>scheduled</option><option>claimed</option>
+        <option>running</option><option>completed</option><option>failed</option>
+        <option>dead_letter</option><option>cancelled</option>
+      </select>
+      <button onclick="loadJobs()">Refresh</button>
+    </div>
+    <div id="jobs-table"></div>
+  </div>
+
+  <div class="card full">
+    <h3>Workers</h3>
+    <div id="workers-table"></div>
+  </div>
+
+  <div class="card full">
+    <h3>Dead Letter Queue</h3>
+    <div id="dlq-table"></div>
+  </div>
+</main>
+
+<script>
+let TOKEN = localStorage.getItem('jsToken') || null; // note: fine for demo dashboard; see design doc
+const API = '';
+
+async function api(path, opts = {}) {
+  const res = await fetch(API + '/api' + path, {
+    ...opts,
+    headers: { 'Content-Type': 'application/json', ...(TOKEN ? { Authorization: 'Bearer ' + TOKEN } : {}), ...(opts.headers||{}) },
+  });
+  if (!res.ok) { console.error(await res.text()); return null; }
+  return res.json();
+}
+
+async function login() {
+  const email = document.getElementById('email').value;
+  const password = document.getElementById('password').value;
+  const r = await fetch('/api/auth/login', { method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify({email,password}) });
+  if (!r.ok) { alert('Login failed'); return; }
+  const data = await r.json();
+  TOKEN = data.token; localStorage.setItem('jsToken', TOKEN);
+  document.getElementById('login-status').textContent = 'logged in as ' + email;
+  refreshAll();
+}
+
+function statusBadge(s) { return `<span class="status ${s}">${s}</span>`; }
+
+async function loadHealth() {
+  const h = await api('/health/summary');
+  if (!h) return;
+  const byStatus = Object.fromEntries(h.jobs_by_status.map(r => [r.status, r.count]));
+  document.getElementById('stat-workers').textContent = h.online_workers;
+  document.getElementById('stat-dlq').textContent = h.dlq_count;
+  document.getElementById('stat-total').textContent = h.jobs_by_status.reduce((a,r)=>a+r.count,0);
+  document.getElementById('stat-completed').textContent = byStatus.completed || 0;
+}
+
+async function loadQueues() {
+  const projects = await api('/projects');
+  if (!projects) return;
+  let html = '<table><tr><th>Queue</th><th>Priority</th><th>Concurrency</th><th>Paused</th><th>Actions</th></tr>';
+  for (const p of projects) {
+    const queues = await api('/queues?project_id=' + p.id);
+    for (const q of queues || []) {
+      html += `<tr>
+        <td>${q.name} <span class="muted">(${p.name})</span></td>
+        <td>${q.priority}</td><td>${q.concurrency_limit}</td>
+        <td>${q.is_paused ? '⏸ paused' : '▶ active'}</td>
+        <td><button onclick="togglePause('${q.id}', ${q.is_paused})">${q.is_paused ? 'Resume' : 'Pause'}</button></td>
+      </tr>`;
+    }
+  }
+  html += '</table>';
+  document.getElementById('queues-table').innerHTML = html;
+}
+
+async function togglePause(id, currentlyPaused) {
+  await api('/queues/' + id, { method:'PATCH', body: JSON.stringify({ is_paused: !currentlyPaused }) });
+  loadQueues();
+}
+
+async function loadJobs() {
+  const status = document.getElementById('filter-status').value;
+  const q = await api('/jobs?limit=20' + (status ? '&status='+status : ''));
+  if (!q) return;
+  let html = `<div class="muted">${q.total} total jobs, page ${q.page}/${q.total_pages}</div><table>
+    <tr><th>Type</th><th>Status</th><th>Attempts</th><th>Priority</th><th>Run At</th><th>Created</th></tr>`;
+  for (const j of q.data) {
+    html += `<tr><td>${j.type}</td><td>${statusBadge(j.status)}</td>
+      <td>${j.attempt_count}/${j.max_attempts}</td><td>${j.priority}</td>
+      <td class="muted">${j.run_at}</td><td class="muted">${j.created_at}</td></tr>`;
+  }
+  html += '</table>';
+  document.getElementById('jobs-table').innerHTML = html;
+}
+
+async function loadWorkers() {
+  const workers = await api('/workers');
+  if (!workers) return;
+  let html = '<table><tr><th>Host</th><th>Status</th><th>Concurrency</th><th>Last Heartbeat</th></tr>';
+  for (const w of workers) {
+    html += `<tr><td><span class="dot ${w.status}"></span>${w.hostname}</td>
+      <td>${w.status}</td><td>${w.concurrency}</td><td class="muted">${w.last_heartbeat_at}</td></tr>`;
+  }
+  html += '</table>';
+  document.getElementById('workers-table').innerHTML = html;
+}
+
+async function loadDLQ() {
+  const rows = await api('/dead-letter');
+  if (!rows) return;
+  let html = '<table><tr><th>Job</th><th>Error</th><th>Attempts</th><th>Failed At</th><th>Action</th></tr>';
+  for (const d of rows) {
+    html += `<tr><td class="muted">${d.original_job_id.slice(0,8)}</td><td>${(d.final_error||'').slice(0,60)}</td>
+      <td>${d.attempt_count}</td><td class="muted">${d.failed_at}</td>
+      <td>${d.reprocessed ? 'retried ✓' : `<button onclick="retryDlq('${d.id}')">Retry</button>`}</td></tr>`;
+  }
+  html += '</table>';
+  document.getElementById('dlq-table').innerHTML = html;
+}
+
+async function retryDlq(id) {
+  await api('/dead-letter/' + id + '/retry', { method:'POST' });
+  loadDLQ(); loadJobs();
+}
+
+async function refreshAll() {
+  if (!TOKEN) return;
+  loadHealth(); loadQueues(); loadJobs(); loadWorkers(); loadDLQ();
+}
+
+if (TOKEN) { document.getElementById('login-status').textContent = 'logged in'; refreshAll(); }
+setInterval(refreshAll, 4000); // live updates via polling
+</script>
+</body>
+</html>
